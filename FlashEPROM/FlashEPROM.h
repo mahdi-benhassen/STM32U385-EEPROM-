@@ -143,4 +143,14 @@ SYN_Status syn_port_flash_write(uint32_t addr, const void *buf, size_t len);
  */
 uint32_t syn_port_flash_sector_size(uint32_t addr);
 
+/**
+ * @brief Handle a Flash double-bit ECC NMI (FLASH_FLAG_ECCD on STM32U385).
+ *
+ * Call this at the top of NMI_Handler(). If a Flash double-bit ECC error caused
+ * the NMI, this clears FLASH_FLAG_ECCD, latches an error flag for
+ * syn_port_flash_read(), and returns true so the caller can return safely
+ * instead of trapping in while(1). Returns false for unrelated NMIs (e.g. CSS).
+ */
+bool FlashEEPROM_HandleEccNmi(void);
+
 #endif /* FLASHEPROM_H_ */

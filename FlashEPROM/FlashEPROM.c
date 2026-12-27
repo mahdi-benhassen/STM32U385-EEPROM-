@@ -191,6 +191,19 @@ SYN_Status syn_port_flash_write(uint32_t addr, const void *buf, size_t len)
     return SYN_OK;
 }
 
+static volatile uint8_t g_flash_ecc_double_err = 0U;
+
+bool FlashEEPROM_HandleEccNmi(void)
+{
+    if (__HAL_FLASH_GET_FLAG(FLASH_FLAG_ECCD) != 0U) {
+        __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ECCD);
+        g_flash_ecc_double_err = 1U;
+        __DSB();
+        return true;
+    }
+    return false;
+}
+
 SYN_Status syn_port_flash_read(uint32_t addr, void *buf, size_t len)
 {
     if (buf == NULL) {
@@ -199,8 +212,58 @@ SYN_Status syn_port_flash_read(uint32_t addr, void *buf, size_t len)
     if (len == 0U) {
         return SYN_OK;
     }
+
+    g_flash_ecc_double_err = 0U;
+    __DSB();
     memcpy(buf, (const void *)(uintptr_t)addr, len);
+    __DSB();
+
+    if (g_flash_ecc_double_err != 0U) {
+        g_flash_ecc_double_err = 0U;
+        memset(buf, 0, len);
+        return SYN_ERROR;
+    }
     return SYN_OK;
+}
+
+#elif defined(FLASH_EEPROM_HOST_TEST)
+
+static volatile uint8_t g_flash_ecc_double_err_host = 0U;
+static volatile uint8_t g_flash_ecc_pending_flag_host = 0U;
+
+void FlashEEPROM_TestSetEccFlag(bool pending)
+{
+    g_flash_ecc_pending_flag_host = pending ? 1U : 0U;
+    if (!pending) {
+        g_flash_ecc_double_err_host = 0U;
+    }
+}
+
+bool FlashEEPROM_TestConsumeEccErr(void)
+{
+    bool err = (g_flash_ecc_double_err_host != 0U);
+    g_flash_ecc_double_err_host = 0U;
+    return err;
+}
+
+bool FlashEEPROM_HandleEccNmi(void)
+{
+    if (g_flash_ecc_pending_flag_host != 0U) {
+        g_flash_ecc_pending_flag_host = 0U;
+        g_flash_ecc_double_err_host = 1U;
+        return true;
+    }
+    return false;
+}
+
+#else /* FLASH_EEPROM_EXTERNAL_PORT */
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+bool FlashEEPROM_HandleEccNmi(void)
+{
+    return false;
 }
 
 #endif /* !FLASH_EEPROM_HOST_TEST && !FLASH_EEPROM_EXTERNAL_PORT */
@@ -249,17 +312,21 @@ static bool eeprom_is_valid_width(uint32_t w)
     return (w == 1U) || (w == 2U) || (w == 4U) || (w == 8U);
 }
 
-static uint32_t eeprom_crc32_flash(uint32_t addr, uint32_t len)
+static bool eeprom_crc32_flash(uint32_t addr, uint32_t len, uint32_t *crc_out)
 {
     uint32_t crc = 0xFFFFFFFFUL;
     uint8_t buf[FLASH_EEPROM_CHUNK_SIZE];
     uint32_t rem = len;
     uint32_t cur = addr;
 
+    if (crc_out == NULL) {
+        return false;
+    }
+
     while (rem > 0U) {
         uint32_t chunk = (rem > sizeof(buf)) ? (uint32_t)sizeof(buf) : rem;
         if (syn_port_flash_read(cur, buf, chunk) != SYN_OK) {
-            return 0U;
+            return false;
         }
         for (uint32_t i = 0U; i < chunk; i++) {
             crc ^= (uint32_t)buf[i];
@@ -270,7 +337,8 @@ static uint32_t eeprom_crc32_flash(uint32_t addr, uint32_t len)
         cur += chunk;
         rem -= chunk;
     }
-    return ~crc;
+    *crc_out = ~crc;
+    return true;
 }
 
 static uint32_t eeprom_crc32_mem(const uint8_t *data, uint32_t len)
@@ -320,8 +388,9 @@ static bool eeprom_slot_is_valid(const FLASH_EEPROM_h *h, uint32_t slot_addr, ui
         return false;
     }
     if (h->CRC_control_flag != CRC_CONTROL_DEACTIVE) {
-        uint32_t calc_crc = eeprom_crc32_flash(slot_addr, h->data_regs_size);
-        if (calc_crc != tr.crc32) {
+        uint32_t calc_crc = 0U;
+        if (!eeprom_crc32_flash(slot_addr, h->data_regs_size, &calc_crc) ||
+            (calc_crc != tr.crc32)) {
             return false;
         }
     }
